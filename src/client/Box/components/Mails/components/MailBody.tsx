@@ -19,6 +19,8 @@ import {
 import { formatFileSize } from "client/lib/formatters";
 import FileIcon from "client/Box/components/FileIcon";
 
+const XHTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+
 interface Props {
   mailId: string;
 }
@@ -29,6 +31,8 @@ export const normalizeViewerLinks = (content: ParentNode) => {
   Array.from(content.querySelectorAll("a")).forEach((anchor) => {
     const target = anchor.getAttribute("target");
     if (!target || target[0] === "_") anchor.setAttribute("target", "_blank");
+    // `a` also matches SVG <a>, which has no innerText.
+    if (anchor.namespaceURI !== XHTML_NAMESPACE) return;
     if (anchor.children.length) return;
     const text = (anchor.textContent || "").replace(/\s+/g, " ").trim();
     if (text.length > MAX_LINK_TEXT_LENGTH) {

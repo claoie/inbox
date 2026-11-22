@@ -106,4 +106,16 @@ describe("normalizeViewerLinks", () => {
     expect(exact.textContent).toBe(exact50);
     expect(paddedLink.textContent).toBe(padded);
   });
+
+  it("skips SVG anchors during link-text pass but ensures target=_blank", async () => {
+    const { normalizeViewerLinks } = await import("./MailBody");
+    const content = buildContent(
+      '<svg><a id="svg-link" href="https://example.com"><rect width="10" height="10"/></a></svg>'
+    );
+
+    normalizeViewerLinks(content);
+
+    const anchor = content.querySelector("#svg-link");
+    expect(anchor?.getAttribute("target")).toBe("_blank");
+  });
 });
