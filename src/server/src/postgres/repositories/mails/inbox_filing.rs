@@ -13,14 +13,16 @@
 //! `Cc` or `Bcc` address on a domain the sender owns ([`own_recipient`]). A
 //! mail to the bare served zone never leaves the server, and one sent
 //! through Mailgun to another of the sender's domains may come back to it,
-//! under the Message-ID Mailgun gave it; such a copy is merged into the sent
-//! row ([`sent_copy_message_id`]), so the mail is in INBOX once.
+//! under the Message-ID Mailgun gave it; since the sent copy is stored under
+//! that same Message-ID, the two meet on `mails_user_message_unique` in
+//! either arrival order, so the mail is in INBOX and Sent once.
 //!
-//! A send files the mail as it saves it; a delivery never does, since its
-//! sender chose its Message-ID. The mail sent to oneself before sends filed
-//! it stays in Sent alone until the one-off repair
-//! `examples/file_sent_to_self.rs`, run by hand, files it; the server never
-//! does.
+//! A send files the mail as it saves it (or promotes an already-delivered
+//! copy in place if Mailgun delivered it back first); a delivery never files
+//! an unfiled sent row, since its sender chose its Message-ID. The mail sent
+//! to oneself before sends filed it stays in Sent alone until the one-off
+//! repair `examples/file_sent_to_self.rs`, run by hand, files it; the server
+//! never does.
 //!
 //! ```ignore
 //! if let Some(address) = own_recipient(&recipients, &owned) {
@@ -48,12 +50,6 @@ where
         .into_iter()
         .map(|address| address.as_ref().trim().to_lowercase())
         .find(|address| address.contains('@') && owned.matches(address))
-}
-
-/// The Message-ID a send stores its sender's copy under, for the Message-ID
-/// `id` the mail went out with from `domain`: the send wraps it once more.
-pub fn sent_copy_message_id(id: &str, domain: &str) -> String {
-    format!("<{id}@{domain}>")
 }
 
 /// Reserves what filing a mail addressed to `address` takes: a UID in the
@@ -378,8 +374,70 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_copy_is_stored_under_the_outgoing_id_wrapped_once_more() {
-        let stored = sent_copy_message_id("<20261210.abc@alice.example>", "alice.example");
-        assert_eq!(stored, "<<20261210.abc@alice.example>@alice.example>");
+    fn a_delivery_arriving_before_the_sent_copy_keeps_its_inbox_uid_and_joins_sent() {
+        test_database::run(async {
+            if !test_database::ready().await {
+                return;
+            }
+            let user = new_user("filing-delivery-first").await;
+            own_domain(&user, "race.test").await;
+            let sender = "me@race.test";
+            let recipient = "hello@race.test";
+            let (account_box, sent_box) = (account_to_box(recipient), account_to_sent_box(sender));
+
+            // A prior mail establishes UID 1 in INBOX, so the racing self-send
+            // receives INBOX UID 2 on delivery.
+            let prior = receive(&user, "<prior@outside.test>", recipient).await;
+            let delivered = receive(&user, "<race@mailgun.test>", recipient).await;
+            let inbox_uid = delivered.uid_domain.unwrap();
+            assert!(inbox_uid > prior.uid_domain.unwrap());
+            let modseq_before = get_highest_modseq(&user, None, false, None).await;
+
+            // The Sent save arrives after the delivery, with Bcc and envelope_from.
+            let uid_domain = get_domain_uid_next(&user, true).await.unwrap();
+            let uid_mailbox = get_account_uid_next(&user, sender, true).await.unwrap();
+            let inbox_filing = Some(reserve_inbox_filing(&user, recipient).await.unwrap());
+            let sent_saved = save_mail(&SaveMailInput {
+                user_id: user.clone(),
+                message_id: "<race@mailgun.test>".to_string(),
+                subject: Some("sent <race@mailgun.test>".to_string()),
+                from_address: Some(party(sender)),
+                to_address: Some(party("client@outside.test")),
+                bcc_address: Some(party(recipient)),
+                bcc_text: Some(recipient.to_string()),
+                envelope_from: Some(party(sender)),
+                envelope_to: Some(json!([{ "address": "client@outside.test" }, { "address": recipient }])),
+                read: true,
+                sent: true,
+                uid_domain: Some(uid_domain),
+                uid_mailbox: Some(uid_mailbox),
+                mailbox: Some(sent_box.clone()),
+                domain_mailbox: Some(INBOX_VIEW.to_string()),
+                inbox_filing,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(sent_saved.id, delivered.id);
+            assert_eq!(sent_saved.uid_domain, Some(uid_domain));
+            assert_eq!(sent_saved.uid_mailbox, Some(uid_mailbox));
+
+            let row = get_mail_by_message_id(&user, "<race@mailgun.test>").await.unwrap().unwrap();
+            assert!(row.sent);
+            assert_eq!(row.uid_domain, uid_domain);
+            // INBOX keeps the UID the delivery already showed, never renumbering.
+            assert_eq!(row.uid_inbox, inbox_uid);
+            assert_eq!(row.bcc_address, Some(party(recipient)));
+            assert_eq!(row.bcc_text.as_deref(), Some(recipient));
+            assert_eq!(row.envelope_from, Some(party(sender)));
+            assert!(row.modseq > modseq_before);
+
+            assert_eq!(get_all_uids(&user, None, false, None).await, vec![prior.uid_domain.unwrap(), inbox_uid]);
+            assert_eq!(get_all_uids(&user, Some(&account_box), false, None).await.len(), 2);
+            assert_eq!(get_all_uids(&user, None, true, None).await, vec![uid_domain]);
+            assert_eq!(get_all_uids(&user, Some(&sent_box), true, None).await, vec![uid_mailbox]);
+        })
     }
 }

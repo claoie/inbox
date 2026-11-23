@@ -32,7 +32,7 @@ use common::database::{TestDatabase, SKIPPED};
 use mail_server::imap::handler::serve_connection;
 use mail_server::imap::util::{account_to_box, account_to_sent_box, SENT_MESSAGES_FOLDER};
 use mail_server::postgres::repositories::mails::imap::{expunge_mails_by_uid, get_all_uids};
-use mail_server::postgres::repositories::mails::inbox_filing::{own_recipient, reserve_inbox_filing, sent_copy_message_id};
+use mail_server::postgres::repositories::mails::inbox_filing::{own_recipient, reserve_inbox_filing};
 use mail_server::postgres::repositories::mails::pivot_decisions::STARRED_MAILBOX;
 use mail_server::postgres::repositories::mails::{
     file_sent_mail, get_account_uid_next, get_domain_uid_next, get_mail_by_message_id, get_uid_next, save_mail,
@@ -172,6 +172,11 @@ async fn send(user_id: &str, message_id: &str, from: &str, to: &str, bcc: Option
         ..Default::default()
     };
     save_mail(&input).await.unwrap().unwrap()
+}
+
+/// Historical double-wrapped Message-ID written before sends stored unwrapped ids.
+fn sent_copy_message_id(id: &str, domain: &str) -> String {
+    format!("<{id}@{domain}>")
 }
 
 /// The id a send stores its copy under for a mail Mailgun took as `local`.

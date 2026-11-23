@@ -335,21 +335,55 @@ describe("a mail sent to oneself", () => {
     const rows = await server.db.rows("mails", { user_id: box.user.id }, "sent, mail_id");
     expect(rows.map((row) => [row.message_id, row.sent, row.uid_inbox])).toEqual([
       [expect.stringMatching(/@remote\.example>$/), false, 0],
-      [`<${mailgunId}@${box.domain}>`, true, 2],
+      [mailgunId, true, 2],
     ]);
     // The delivery's envelope is merged into the row.
     expect(rows[1]!.envelope_to).toEqual([{ address: box.hello }]);
     const imap = await session(box);
     expect(await listing(imap, "INBOX")).toEqual(["* 1 FETCH (UID 1 FLAGS ())", "* 2 FETCH (UID 2 FLAGS (\\Seen))"]);
+    expect(await listing(imap, "Sent Messages")).toEqual(["* 1 FETCH (UID 1 FLAGS (\\Seen))"]);
     imap.close();
   });
 
-  test("a delivery naming someone's sent mail is not merged into it unless that mail was sent to themselves", async () => {
+  test("when Mailgun delivers the self-sent copy before the Sent record is saved, both INBOX and Sent hold the one row", async () => {
+    const box = await account();
+    await deliver(server, { to: box.hello, subject: "From outside" });
+    const mailgunId = `<delivery-first-${box.user.username}@${server.domain}>`;
+    // Mailgun delivers the message back to our MX before send_mail finishes
+    // saving the Sent copy.
+    server.mailgun.replyOnce(async () => {
+      const delivered = await deliverMail(server, {
+        from: box.me,
+        to: [box.hello],
+        data: rfc822({ from: box.me, to: box.hello, subject: "Delivery first", text: "remember", messageId: mailgunId }),
+      });
+      expect(delivered.accepted).toBe(true);
+      return Response.json({ id: mailgunId, message: "Queued. Thank you." });
+    });
+    await sendNote(box, "Delivery first");
+    const rows = await server.db.rows("mails", { user_id: box.user.id }, "sent, mail_id");
+    expect(rows.map((row) => [row.message_id, row.sent, row.uid_inbox])).toEqual([
+      [expect.stringMatching(/@remote\.example>$/), false, 0],
+      [mailgunId, true, 2],
+    ]);
+    const imap = await session(box);
+    // INBOX keeps the UID assigned when the delivery landed; Sent holds the
+    // promoted row under its Sent UID.
+    expect(await listing(imap, "INBOX")).toEqual(["* 1 FETCH (UID 1 FLAGS ())", "* 2 FETCH (UID 2 FLAGS ())"]);
+    expect(await messages(imap, "INBOX/accounts/hello")).toBe(2);
+    expect(await listing(imap, "Sent Messages")).toEqual(["* 1 FETCH (UID 1 FLAGS ())"]);
+    expect(await messages(imap, "Sent Messages/accounts/me")).toBe(1);
+    imap.close();
+  });
+
+  test("a delivery naming an unfiled sent mail merges into it and leaves it out of INBOX", async () => {
     const box = await account();
     const mailgunId = `<outgoing-${box.user.username}@${server.domain}>`;
     server.mailgun.replyOnce(() => Response.json({ id: mailgunId, message: "Queued. Thank you." }));
     await sendNote(box, "To a friend", "friend@remote.example");
-    // The friend writes back under the Message-ID they saw, posing as the sender.
+    // The friend writes back under the Message-ID they saw, posing as the sender:
+    // it merges into the unfiled Sent row and leaves it out of INBOX, so nothing
+    // in INBOX can take the Sent record away.
     const result = await deliverMail(server, {
       from: "friend@remote.example",
       to: [box.hello],
@@ -357,25 +391,10 @@ describe("a mail sent to oneself", () => {
     });
     expect(result.accepted).toBe(true);
     const rows = await server.db.rows("mails", { user_id: box.user.id }, "sent, mail_id");
-    expect(rows.map((row) => [row.message_id, row.sent, row.uid_inbox])).toEqual([
-      [mailgunId, false, 0],
-      [`<${mailgunId}@${box.domain}>`, true, 0],
-    ]);
-    // Nor is one naming the stored id itself, which the friend can work out:
-    // it merges into the sent row and leaves it out of INBOX, so nothing in
-    // INBOX can take the Sent record away.
-    const stored = await deliverMail(server, {
-      from: "friend@remote.example",
-      to: [box.hello],
-      data: rfc822({ from: "friend@remote.example", to: box.hello, subject: "Stored id", text: "x", messageId: `<${mailgunId}@${box.domain}>` }),
-    });
-    expect(stored.accepted).toBe(true);
-    const [sent] = await server.db.pick("mails", ["sent", "uid_inbox"], { user_id: box.user.id, message_id: `<${mailgunId}@${box.domain}>` });
-    expect(sent).toEqual({ sent: true, uid_inbox: 0 });
+    expect(rows.map((row) => [row.message_id, row.sent, row.uid_inbox])).toEqual([[mailgunId, true, 0]]);
     const imap = await session(box);
-    // INBOX holds the posing mail alone, received as a mail of its own.
-    expect(await listing(imap, "INBOX")).toEqual(["* 1 FETCH (UID 1 FLAGS ())"]);
-    expect(await messages(imap, "INBOX/accounts/hello")).toBe(1);
+    expect(await messages(imap, "INBOX")).toBe(0);
+    expect(await messages(imap, "INBOX/accounts/hello")).toBe(0);
     expect(await messages(imap, "Sent Messages")).toBe(1);
     imap.close();
   });

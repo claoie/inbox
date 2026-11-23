@@ -127,8 +127,8 @@ describe("POST /api/mails/send — delivered over SMTP when Mailgun refuses", ()
     const messageId = header(message!.data, "Message-ID")!;
     expect(messageId).toMatch(new RegExp(`^<[0-9a-f]{32}@${OWN.replace(/\./g, "\\.")}>$`));
     expect(await countMails(server, box.id)).toBe(before + 1);
-    // As with Mailgun's id, the stored one wraps the id again.
-    expect((await latestMail(server, box.id)).message_id).toBe(`<${messageId}@${OWN}>`);
+    // As with Mailgun's id, the stored copy keeps the outgoing Message-ID.
+    expect((await latestMail(server, box.id)).message_id).toBe(messageId);
   });
 
   test("a refusal from the recipient's server is what the sender reads, and nothing is kept", async () => {

@@ -34,13 +34,13 @@ use serde_json::{json, Value};
 
 use super::core_query::{build_mail_exists_query, build_mark_mail_spam_query};
 use super::counters::{
-    build_delete_mailbox_uid_query, build_mailbox_uid_query, build_modseq_query, build_write_mailbox_uid_query,
-    get_next_modseq, reserve_next_uid_in, sync_mailbox_pivot, write_mailbox_uid,
+    build_delete_mailbox_uid_query, build_domain_uid_query, build_mailbox_uid_query, build_modseq_query,
+    build_write_mailbox_uid_query, get_next_modseq, reserve_next_uid_in, sync_mailbox_pivot, write_mailbox_uid,
 };
 use super::mapping_decisions::{decide_mapping_writes, MappingScope, MappingWrite, MappingWriteInput};
 use super::model::{
-    mails_table, MailModel, ENVELOPE_TO, MAIL_ID, MESSAGE_ID, MODSEQ, READ, RFC822_SIZE, SAVED, UID_INBOX,
-    UPDATED, USER_ID,
+    mails_table, MailModel, ENVELOPE_TO, MAIL_ID, MESSAGE_ID, MODSEQ, READ, RFC822_SIZE, SAVED, SENT, UID_DOMAIN,
+    UID_INBOX, UPDATED, USER_ID,
 };
 use super::pivot_decisions::{STARRED_MAILBOX, TRASH_MAILBOX};
 use super::rfc822_size::{compute_full_message_size, MailForSize};
@@ -479,8 +479,9 @@ fn merge_envelope_to(existing: Option<&Value>, incoming: &Value) -> Result<Value
 
 /// The unique `(user_id, message_id)` refused the INSERT: the user already
 /// holds this Message-ID. That happens legitimately when one mail is
-/// delivered to several of the user's accounts under separate envelopes, so
-/// the delivery is merged into the row that exists.
+/// delivered to several of the user's accounts under separate envelopes, or
+/// when a self-sent mail's returning delivery meets its Sent copy in either
+/// arrival order, so the write is merged into the row that exists.
 async fn merge_into_existing(input: &SaveMailInput) -> Result<Option<SavedMail>> {
     let Some(existing) = get_mail_by_message_id(&input.user_id, &input.message_id).await? else {
         return Ok(None);
@@ -511,41 +512,68 @@ async fn merge_into_existing(input: &SaveMailInput) -> Result<Option<SavedMail>>
         mails_table().update_where(&same_message, &data, &[]).await?;
     }
 
-    // A sent write that carries a filing files an unfiled sent row into
-    // INBOX, under the filing's UID. A delivery never files one: its sender
-    // chose the Message-ID, so filing on it would let anyone who knows a
-    // sent mail's id put that mail in its owner's INBOX.
-    let received_uid = match received_side_uid(&existing, input) {
-        ReceivedUid::Held(uid) => Some(uid),
-        ReceivedUid::Offered(uid) => {
-            let (user_id, mail_id) = (input.user_id.clone(), existing.mail_id.clone());
-            let filed = with_transaction(move |tx| {
-                Box::pin(async move { file_into_inbox(tx, &user_id, &mail_id, uid).await })
-            });
-            Some(filed.await?.0)
-        }
-        ReceivedUid::None => None,
-    };
+    // When a self-sent mail's returning delivery lands before its Sent copy
+    // is saved, promote the received row in place: keep its INBOX UID in
+    // `uid_inbox` so IMAP INBOX never renumbers, move it onto `sent = true`
+    // under the freshly reserved Sent UID, and carry over sender/Bcc fields
+    // the delivery did not have.
+    let (surviving_uid_domain, surviving_sent, received_uid) =
+        if !existing.sent && input.sent && input.inbox_filing.is_some() {
+            let (mail_id, input_owned) = (existing.mail_id.clone(), input.clone());
+            let (sent_uid, uid_inbox) = with_transaction(move |tx| {
+                Box::pin(async move { promote_received_to_sent(tx, &mail_id, &input_owned).await })
+            })
+            .await?;
+            (sent_uid, true, Some(uid_inbox))
+        } else {
+            // A sent write that carries a filing files an unfiled sent row
+            // into INBOX, under the filing's UID. A delivery never files one:
+            // its sender chose the Message-ID, so filing on it would let
+            // anyone who knows a sent mail's id put that mail in its owner's
+            // INBOX.
+            let received_uid = match received_side_uid(&existing, input) {
+                ReceivedUid::Held(uid) => Some(uid),
+                ReceivedUid::Offered(uid) => {
+                    let (user_id, mail_id) = (input.user_id.clone(), existing.mail_id.clone());
+                    let filed = with_transaction(move |tx| {
+                        Box::pin(async move { file_into_inbox(tx, &user_id, &mail_id, uid).await })
+                    });
+                    Some(filed.await?.0)
+                }
+                ReceivedUid::None => None,
+            };
+            (existing.uid_domain, existing.sent, received_uid)
+        };
 
     // The domain view describes the SURVIVING row, so its UID and side come
-    // off `existing`: the caller's reservation belongs to an INSERT that
-    // never happened, and its `sent` describes a different delivery of the
-    // same Message-ID. A sent row filed into INBOX is on the received side
-    // under its `uid_inbox`. The mapped destination is the caller's own.
-    let (side_uid, side_sent) = match received_uid {
-        Some(uid) => (uid, false),
-        None => (existing.uid_domain, existing.sent),
-    };
-    let mut writes = decide_mapping_writes(&MappingWriteInput {
-        mailbox: input.mailbox.clone(),
-        uid_mailbox: input.uid_mailbox,
-        domain_mailbox: input.domain_mailbox.clone(),
-        uid_domain: Some(side_uid),
-        sent: side_sent,
-    });
-    if let (true, Some(filing), Some(uid_inbox)) = (input.sent, &input.inbox_filing, received_uid) {
+    // off the surviving row: the caller's reservation belongs to an INSERT
+    // that never happened, unless promotion above claimed it for Sent. A sent
+    // write carrying an `inbox_filing` writes INBOX mappings through
+    // `filing.mapping_writes(uid_inbox)`, so its primary mapping write stays
+    // on the sent side without duplicating the INBOX domain row.
+    let writes = if let (true, Some(filing), Some(uid_inbox)) = (input.sent, &input.inbox_filing, received_uid) {
+        let mut writes = decide_mapping_writes(&MappingWriteInput {
+            mailbox: input.mailbox.clone(),
+            uid_mailbox: input.uid_mailbox,
+            domain_mailbox: None,
+            uid_domain: Some(surviving_uid_domain),
+            sent: true,
+        });
         writes.extend(filing.mapping_writes(uid_inbox));
-    }
+        writes
+    } else {
+        let (side_uid, side_sent) = match received_uid {
+            Some(uid) => (uid, false),
+            None => (surviving_uid_domain, surviving_sent),
+        };
+        decide_mapping_writes(&MappingWriteInput {
+            mailbox: input.mailbox.clone(),
+            uid_mailbox: input.uid_mailbox,
+            domain_mailbox: input.domain_mailbox.clone(),
+            uid_domain: Some(side_uid),
+            sent: side_sent,
+        })
+    };
     let persisted_uid = record_mappings(&input.user_id, &existing.mail_id, &writes, input.mailbox.as_deref()).await?;
     // Mirror the placement flip into the mapped-utility pivots. A flag the
     // placement didn't touch is skipped: the invariant already held.
@@ -557,14 +585,77 @@ async fn merge_into_existing(input: &SaveMailInput) -> Result<Option<SavedMail>>
         input.mailbox.as_deref(),
     )
     .await?;
-    // The caller's `uid_domain` is a fresh reservation no row carries; the
-    // surviving row's own is what a COPYUID / APPENDUID has to report: on the
-    // received side, the UID INBOX shows it under.
+    // The caller's `uid_domain` is a fresh reservation no row carries (unless
+    // promotion above claimed it for Sent); the surviving row's own is what a
+    // COPYUID / APPENDUID has to report: on the received side, the UID INBOX
+    // shows it under.
     let uid_domain = match (input.sent, received_uid) {
         (false, Some(uid)) => uid,
-        _ => existing.uid_domain,
+        _ => surviving_uid_domain,
     };
     Ok(Some(SavedMail { id: existing.mail_id, uid_mailbox: persisted_uid, uid_domain: Some(uid_domain) }))
+}
+
+/// Promotes a received row `mail_id` to a filed Sent row in `tx` when a
+/// self-sent mail's returning delivery landed before `send_mail` saved its
+/// Sent copy. Returns `(sent_uid_domain, uid_inbox)`.
+async fn promote_received_to_sent(tx: &Tx, mail_id: &str, input: &SaveMailInput) -> Result<(i64, i64)> {
+    let filing = input.inbox_filing.as_ref().expect("promote_received_to_sent requires an inbox_filing");
+    let this_row = [(MAIL_ID, SelectFilter::from(mail_id)), (USER_ID, SelectFilter::from(&input.user_id))];
+    let row = match run_in(Some(tx), mails_table().prepare_query_one(&this_row, None)?).await?.rows.first() {
+        Some(record) => MailModel::from_record(record)?,
+        None => bail!("the received mail to promote to sent is gone"),
+    };
+    if row.sent {
+        if row.uid_inbox > 0 {
+            return Ok((row.uid_domain, row.uid_inbox));
+        }
+        let (uid_inbox, _) = file_into_inbox(tx, &input.user_id, mail_id, filing.uid).await?;
+        return Ok((row.uid_domain, uid_inbox));
+    }
+
+    let uid_inbox = if row.uid_domain > 0 { row.uid_domain } else { filing.uid };
+    if uid_inbox <= 0 {
+        bail!("a mail is filed into INBOX under a UID above 0, not {uid_inbox}");
+    }
+    let sent_uid = match input.uid_domain.filter(|uid| *uid > 0) {
+        Some(uid) => uid,
+        None => reserve_next_uid_in(Some(tx), build_domain_uid_query(&input.user_id, true)).await?,
+    };
+    let modseq = reserve_next_uid_in(Some(tx), build_modseq_query(&input.user_id)).await?;
+
+    let mut data: Vec<(&str, SetValue)> = vec![
+        (SENT, SetValue::from(true)),
+        (UID_DOMAIN, SetValue::from(sent_uid)),
+        (UID_INBOX, SetValue::from(uid_inbox)),
+        (MODSEQ, SetValue::from(modseq)),
+        (UPDATED, SetValue::DbNow),
+    ];
+    if let Some(envelope_from) = input.envelope_from.as_ref().filter(|value| truthy(value)) {
+        data.push(("envelope_from", SetValue::Value(Param::json(envelope_from))));
+    }
+    if row.bcc_address.is_none() {
+        if let Some(bcc_address) = input.bcc_address.as_ref().filter(|value| truthy(value)) {
+            data.push(("bcc_address", SetValue::Value(Param::json(bcc_address))));
+            if let Some(bcc_text) = input.bcc_text.as_deref().filter(|text| !text.is_empty()) {
+                data.push(("bcc_text", SetValue::from(bcc_text)));
+            }
+        }
+    }
+    if row.from_address.is_none() {
+        if let Some(from_address) = input.from_address.as_ref().filter(|value| truthy(value)) {
+            data.push(("from_address", SetValue::Value(Param::json(from_address))));
+            if let Some(from_text) = input.from_text.as_deref().filter(|text| !text.is_empty()) {
+                data.push(("from_text", SetValue::from(from_text)));
+            }
+        }
+    }
+
+    let filters = [(USER_ID, Filter::from(&input.user_id)), (MAIL_ID, Filter::from(mail_id))];
+    if let Some(update) = mails_table().prepare_update_where(&filters, &data, &[])? {
+        run_in(Some(tx), update).await?;
+    }
+    Ok((sent_uid, uid_inbox))
 }
 
 /// The UID a merge finds or makes for the surviving row on the received side.

@@ -24,15 +24,14 @@ use crate::imap::util::{account_to_box, account_to_sent_box};
 use crate::mime::address::{OneOrMany, ParsedAddress, ParsedAddressValue};
 use crate::mime::parser::ParsedMessage;
 use crate::models::User;
-use crate::postgres::repositories::mails::inbox_filing::sent_copy_message_id;
 use crate::postgres::repositories::mails::{
-    get_account_uid_next, get_domain_uid_next, get_mail_by_message_id, save_mail as repository_save_mail,
-    InboxFiling, SaveMailInput, SavedMail, INBOX_VIEW,
+    get_account_uid_next, get_domain_uid_next, save_mail as repository_save_mail, InboxFiling, SaveMailInput,
+    SavedMail, INBOX_VIEW,
 };
 use crate::spam::service::check_spam;
 use crate::spam::types::{EmailContext, SpamCheckResult};
 use crate::users::{get_user, UserQuery};
-use crate::domains::{domain_of_address, resolve_delivery_domain, DeliveryDomain};
+use crate::domains::{resolve_delivery_domain, DeliveryDomain};
 use crate::util::get_random_id;
 use crate::{js, logger, push};
 
@@ -303,10 +302,7 @@ async fn save_incoming_mail(
         logger::warn("Skipping saving mail", json!({ "incoming": incoming }));
         return Ok(None);
     };
-    let mut mail = convert_mail(&user, incoming).await?;
-    if let Some(user_id) = user.id.as_deref().filter(|id| !id.is_empty()) {
-        adopt_sent_copy_id(user_id, &mut mail).await;
-    }
+    let mail = convert_mail(&user, incoming).await?;
 
     let spam_result = match user.id.as_deref().filter(|id| !id.is_empty()) {
         Some(user_id) => {
@@ -335,29 +331,6 @@ async fn save_incoming_mail(
 
     let saved = save_mail(&mail, user.id.as_deref(), spam_result.as_ref()).await?;
     Ok(saved.map(|_| username))
-}
-
-/// A mail its owner sent through Mailgun to another of their own domains can
-/// come back to them, under the Message-ID Mailgun gave it. Their sent copy
-/// is stored under that id wrapped once more ([`sent_copy_message_id`]), and
-/// it is in INBOX already, so the delivery takes the copy's id and is merged
-/// into it rather than stored a second time. Only a copy filed into INBOX
-/// (addressed to its sender) is taken: `From` is the sender's word, and a
-/// Mailgun id is in the header of every mail sent with it, so anyone it was
-/// sent to could name it. A lookup that fails leaves the mail as it came.
-async fn adopt_sent_copy_id(user_id: &str, mail: &mut Mail) {
-    let Some(domain) = first_address(mail.from.as_ref()).map(|address| domain_of_address(&address)) else {
-        return;
-    };
-    if domain.is_empty() {
-        return;
-    }
-    let copy_id = sent_copy_message_id(&mail.message_id, &domain);
-    match get_mail_by_message_id(user_id, &copy_id).await {
-        Ok(Some(copy)) if copy.sent && copy.uid_inbox > 0 => mail.message_id = copy_id,
-        Ok(_) => {}
-        Err(error) => logger::warn_with("Failed to look for the sent copy of a mail", json!({}), &format!("{error:#}")),
-    }
 }
 
 fn first_address(address: Option<&MailAddress>) -> Option<String> {
