@@ -319,6 +319,7 @@ fn mails() -> TableDef {
         .column(optional("html_line_count", Type::Int))
         .column(optional("in_reply_to", Type::Text))
         .column(optional("reference_ids", Type::Json))
+        .column(created("ingested"))
         .column(stamped("updated"))
         .column(text("thread_subject_key"))
         // The UID a sent mail addressed to its owner holds in INBOX, from the
@@ -656,7 +657,8 @@ mod tests {
             ]
         );
         let mails = table("mails");
-        assert_eq!(mails.columns().len(), 41);
+        assert_eq!(mails.columns().len(), 42);
+        assert!(mails.has_column("ingested"));
         assert!(!mails.has_column("search_vector"));
         assert_eq!(mails.column_type("modseq"), Some(&Type::Int));
         assert_eq!(mails.columns().first(), Some(&"mail_id"));

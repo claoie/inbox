@@ -43,7 +43,7 @@ pub async fn get_unread_notifications(user_ids: &[String]) -> HashMap<String, Ba
         .group_by([col("user_id")])
         .select("user_id", col("user_id"))
         .select("unread_count", count().filter(col("read").eq(false)))
-        .select("latest", max(col("date")));
+        .select("latest", max(col("ingested")));
     match pool().rows(query).await {
         Ok(rows) => rows
             .iter()
