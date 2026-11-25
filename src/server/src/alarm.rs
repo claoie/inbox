@@ -14,15 +14,19 @@
 //! goes to the webhook. Every alarm here notifies, so none is dropped.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::StatusCode;
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 
+use crate::sync::LockUnpoisoned;
 use crate::util::is_http_url;
 use crate::{env, js, logger};
 
@@ -413,7 +417,7 @@ impl Outbox {
     async fn post_to_webhook(&self, webhook_url: &str, alarm: &Alarm) {
         let now = js::now_ms();
         {
-            let mut posted_at = self.webhook_posted_at.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut posted_at = self.webhook_posted_at.lock_unpoisoned();
             let key = alarm.cooldown_key();
             if now - posted_at.get(key).copied().unwrap_or(0) < COOLDOWN_MS {
                 return;
@@ -484,6 +488,36 @@ pub fn startup_failure(error: &anyhow::Error) -> (String, Alarm) {
     (format!("Fatal error during startup: {message}"), alarm)
 }
 
+/// How long a process that is about to exit waits for its alarm to go out:
+/// the monitor push with its retry, then 5 s for the webhook.
+const EXIT_ALARM_TIMEOUT: Duration = Duration::from_secs(MONITOR_PUSH_LIMIT.as_secs() + 5);
+
+/// Spawns a task the server cannot do its job without: a listener's accept
+/// loop. A panic there would leave the port open but unanswered, and the
+/// process up, so the container's restart policy would never act. Instead the
+/// panic pages and the process exits, and the restart brings up a fresh one:
+/// what the Bun server does on an uncaught exception.
+pub fn spawn_essential<F>(name: &'static str, task: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(async move {
+        match AssertUnwindSafe(task).catch_unwind().await {
+            Ok(output) => output,
+            Err(_) => exit_after_essential_panic(name).await,
+        }
+    })
+}
+
+async fn exit_after_essential_panic(name: &str) -> ! {
+    crate::logger::error_with("Essential task panicked, exiting", json!({ "task": name }), &"panic");
+    let description = format!("**Task:** {name}\nThe server exits so that it is restarted.");
+    let alarm = Alarm::error("server.restarting", "Server Restarting", description).field("task", name);
+    let _ = tokio::time::timeout(EXIT_ALARM_TIMEOUT, alarm.send()).await;
+    std::process::exit(1)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -499,6 +533,29 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    const EXIT_CHILD: &str = "MAIL_TEST_ESSENTIAL_PANIC_CHILD";
+
+    #[test]
+    fn a_panic_in_an_essential_task_exits_the_process_with_status_1() {
+        if std::env::var_os(EXIT_CHILD).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _ = runtime.block_on(async { spawn_essential("test task", async { panic!("fault in an essential task") }).await });
+            panic!("the process should have exited before the task was joined");
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "alarm::tests::a_panic_in_an_essential_task_exits_the_process_with_status_1"])
+            .env(EXIT_CHILD, "1")
+            .env_remove("DISCORD_ALARM_WEBHOOK")
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(1), "{}", String::from_utf8_lossy(&status.stdout));
+    }
+
+    #[tokio::test]
+    async fn an_essential_task_that_finishes_hands_back_its_output() {
+        assert_eq!(spawn_essential("test task", async { 7 }).await.unwrap(), 7);
+    }
 
     #[test]
     fn the_body_is_one_embed_in_a_fixed_field_order() {
