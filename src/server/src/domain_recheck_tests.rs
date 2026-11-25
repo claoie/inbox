@@ -235,7 +235,7 @@ fn a_record_missing_for_fourteen_days_releases_its_domain() {
         let name = "lapsed.recheck.test";
         proved(&owner, name, "lapsed-token").await;
         let domain_id = find_domain(name).await.unwrap().unwrap().domain_id;
-        crate::database::repositories::domains::grant_viewer(&domain_id, &viewer).await.unwrap();
+        crate::database::repositories::domains::grant_viewer(&domain_id, &owner, &viewer).await.unwrap();
         let dns = Txt::default();
 
         missing_for(name, RECORD_MISSING_DAYS - 1).await;
