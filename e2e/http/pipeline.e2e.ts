@@ -623,10 +623,10 @@ describe("the 1 MiB limit on a JSON body", () => {
       });
       socket.on("connect", () => {
         socket.write(head);
-        const megabyte = Buffer.alloc(1024 * 1024, 0x20);
-        for (let i = 0; i < 11; i++) {
-          socket.write(`${megabyte.length.toString(16)}\r\n`);
-          socket.write(megabyte);
+        const chunk = Buffer.alloc(128 * 1024, 0x20);
+        for (let i = 0; i <= ONE_MIB / chunk.length; i++) {
+          socket.write(`${chunk.length.toString(16)}\r\n`);
+          socket.write(chunk);
           socket.write("\r\n");
         }
         socket.write("0\r\n\r\n");
