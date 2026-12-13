@@ -14,7 +14,11 @@
 //! as Postgres named them. Secondary indexes are named for what they serve;
 //! the `INDEX_*` constants below say which reads each one is for.
 //!
-//! `mails` differs from Postgres in three columns. It has `uid_inbox`, the
+//! `mails` differs from Postgres in four columns. It has `ingested`, the
+//! insert-only arrival timestamp the push gate reads, which came after the
+//! move: [`migrate`](super::migration::migrate) adds it with the column's
+//! `now()` default on existing rows, and each new row stamps its arrival
+//! time. It has `uid_inbox`, the
 //! UID a sent mail addressed to its owner holds in INBOX, which came after
 //! the move: every mail copied from Postgres has 0, as for a mail not filed
 //! into INBOX. A send files one there, and the one-off repair
