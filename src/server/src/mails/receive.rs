@@ -265,16 +265,8 @@ pub async fn save_mail_handler(data: &IncomingMail, options: &SaveMailHandlerOpt
 
     let saves = deliveries.iter().map(|delivery| save_incoming_mail(&delivery.owner_id, data, options));
     let saved = futures_util::future::join_all(saves).await;
-    let mut usernames = Vec::new();
-    let mut ringing = Vec::new();
-    for result in saved {
-        if let Some(stored) = result? {
-            if !stored.is_spam {
-                ringing.push(stored.username.clone());
-            }
-            usernames.push(stored.username);
-        }
-    }
+    let stored: Vec<StoredIncoming> = saved.into_iter().collect::<anyhow::Result<Vec<_>>>()?.into_iter().flatten().collect();
+    let (usernames, ringing) = partition_stored_deliveries(stored);
     let stored_count = usernames.len();
     if stored_count == 0 {
         logger::warn(
@@ -297,6 +289,20 @@ pub async fn save_mail_handler(data: &IncomingMail, options: &SaveMailHandlerOpt
 struct StoredIncoming {
     username: String,
     is_spam: bool,
+}
+
+/// Splits stored deliveries into every owner whose mailbox changed (for IDLE)
+/// and the subset whose stored row is not spam (for web push).
+fn partition_stored_deliveries(stored: impl IntoIterator<Item = StoredIncoming>) -> (Vec<String>, Vec<String>) {
+    let mut usernames = Vec::new();
+    let mut ringing = Vec::new();
+    for item in stored {
+        if !item.is_spam {
+            ringing.push(item.username.clone());
+        }
+        usernames.push(item.username);
+    }
+    (usernames, ringing)
 }
 
 /// Stores the message with `owner_id`, answering the owner and the spam
@@ -802,6 +808,24 @@ mod tests {
             attachment.to_json(),
             json!({ "filename": "unnamed_file", "contentType": "text/plain", "content": { "data": "id" }, "size": 0 })
         );
+    }
+
+    #[test]
+    fn stored_deliveries_keep_spam_owners_for_idle_but_not_web_push() {
+        let (usernames, ringing) = partition_stored_deliveries([
+            StoredIncoming { username: "clean".into(), is_spam: false },
+            StoredIncoming { username: "spam".into(), is_spam: true },
+        ]);
+        assert_eq!(usernames, vec!["clean", "spam"]);
+        assert_eq!(ringing, vec!["clean"]);
+
+        let (usernames, ringing) = partition_stored_deliveries([StoredIncoming { username: "spam".into(), is_spam: true }]);
+        assert_eq!(usernames, vec!["spam"]);
+        assert!(ringing.is_empty());
+
+        let (usernames, ringing) = partition_stored_deliveries(Vec::new());
+        assert!(usernames.is_empty());
+        assert!(ringing.is_empty());
     }
 
     #[tokio::test]
