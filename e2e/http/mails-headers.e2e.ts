@@ -563,7 +563,7 @@ describe("GET /api/mails/headers/:account — whose account", () => {
 
   test("a domain the user used to own still reads their rows for it", async () => {
     const former = await newMailbox(server);
-    await server.db.query("INSERT INTO former_domains (user_id, name) VALUES ($1, $2)", [former.id, "gone.example"]);
+    await server.db.insert("former_domains", { user_id: former.id, name: "gone.example" });
     await former.mail({ subject: "kept", to: [addr("info@gone.example")] });
     expect(subjects(await list(former, "", "info@gone.example"))).toEqual(["kept"]);
   });
