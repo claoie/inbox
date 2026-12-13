@@ -128,6 +128,7 @@ const mountAccounts = async (options: MountOptions = {}) => {
   const selectedAccountCalls: string[] = [];
   const allAccountsCalls: boolean[] = [];
   const enterSearchCalls: number[] = [];
+  const newMailsTotalCalls: number[] = [];
 
   // Minimum context `Accounts` reads.
   const contextValue = {
@@ -162,7 +163,9 @@ const mountAccounts = async (options: MountOptions = {}) => {
       allAccountsCalls.push(value);
     },
     newMailsTotal,
-    setNewMailsTotal: () => {},
+    setNewMailsTotal: (value: number) => {
+      newMailsTotalCalls.push(value);
+    },
     preSearchAccount: { current: "" },
     preSearchCategory: { current: Category.AllMails },
     enterSearch: () => {
@@ -287,6 +290,7 @@ const mountAccounts = async (options: MountOptions = {}) => {
     selectedAccountCalls,
     allAccountsCalls,
     enterSearchCalls,
+    newMailsTotalCalls,
     waitForRail,
     clickRailItem,
     clickAccountRow,
@@ -823,6 +827,16 @@ describe("All accounts entry", () => {
       await mounted.clickAllAccounts();
       expect(mounted.allAccountsCalls).toEqual([true]);
       expect(mounted.categoryCalls).toEqual([Category.SpamMails]);
+    } finally {
+      await mounted.teardown();
+    }
+  });
+
+  it("sets newMailsTotal from unread_mail_count instead of summing accounts", async () => {
+    const mounted = await mountAccounts();
+    try {
+      await mounted.waitForRail();
+      expect(mounted.newMailsTotalCalls).toEqual([3]);
     } finally {
       await mounted.teardown();
     }

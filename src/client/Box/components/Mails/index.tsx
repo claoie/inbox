@@ -1257,8 +1257,9 @@ const RenderedMails = ({
     // Search shows the loaded result count; every folder shows the selected
     // account's count from the accounts buckets (null until they load, in
     // which case the header is the category name alone). The unified view
-    // sums the folder's count across every account instead; the title above
-    // already names the view, so the label names the folder.
+    // reads `allAccountsCount` instead (`unread_mail_count` for All, summed
+    // across own accounts for the other folders); the title above already
+    // names the view, so the label names the folder.
     const viewName = selectedCategory;
     const accountCount =
       selectedCategory === Category.Search

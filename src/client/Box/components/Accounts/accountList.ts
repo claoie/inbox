@@ -125,9 +125,10 @@ export const accountBadge = (account: Account, category: Category): Badge => {
 };
 
 /**
- * The badge a folder tab shows: All Mails carries the received unread total.
- * Every badge shows whether or not its folder is the current one, so counts
- * never come and go on navigation.
+ * The badge a folder tab shows: All Mails carries `unread_mail_count`
+ * (counted once per unread message), Saved carries saved mail, and Sent /
+ * Spam carry their unread totals. Every badge shows whether or not its folder
+ * is the current one, so counts never come and go on navigation.
  */
 export const folderBadge = (
   category: Exclude<Category, Category.Search>,

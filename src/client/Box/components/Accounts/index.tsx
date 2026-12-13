@@ -216,10 +216,10 @@ const Accounts = ({
     { enabled: !!searchValue, cacheTime: 0, retry: false }
   );
 
-  // The folder-level badge totals (design doc §5/§9): the same per-folder
-  // rule as the Folders sheet — saved for Saved, unread everywhere else —
-  // summed over the accounts payload already in hand. Shared by the rail
-  // folder tabs below and the narrow-nav sheet.
+  // The folder-level badge totals (design doc §5/§9): `unread_mail_count`
+  // for All, saved for Saved, and unread summed over the folder's bucket for
+  // Sent and Spam. Shared by the rail folder tabs below and the narrow-nav
+  // sheet.
   const folderCounts = folderBadgeCounts(query.data);
 
   // The list on screen spans every account: any folder with the flag on.
