@@ -85,7 +85,7 @@ import { FROM_LIST_STATE, mailPagePath, openedFromList } from "./mailPage";
 import {
   UNDO_WINDOW_MS,
   cancelDelete,
-  scheduleDelete,
+  scheduleDeleteBatch,
   withoutPendingDeletes
 } from "./pendingDeletes";
 import { trackMarkRead, withPendingReads } from "./pendingReads";
@@ -1132,13 +1132,16 @@ const RenderedMails = ({
 
       // No confirm: the delete waits out the undo window instead, so a slip
       // costs one tap on Undo rather than the mail.
-      mails.forEach((m) =>
-        scheduleDelete(m.id, () => {
-          watchWrites([requestDeleteMail(m)]).then((landed) => {
-            if (landed) queryClient.invalidateQueries(accountsCache.key);
-          });
-        })
-      );
+      const byId = new Map(mails.map((m) => [m.id, m]));
+      scheduleDeleteBatch([...byId.keys()], (ids) => {
+        const requests = ids.flatMap((id) => {
+          const mail = byId.get(id);
+          return mail ? [requestDeleteMail(mail)] : [];
+        });
+        watchWrites(requests).then((landed) => {
+          if (landed) queryClient.invalidateQueries(accountsCache.key);
+        });
+      });
 
       showToast({
         message: deletedMessage(rows, selectedCategory),
